@@ -1,1 +1,0 @@
-python -m pip install ./aabb_calc_cpp

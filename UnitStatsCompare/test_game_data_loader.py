@@ -7,6 +7,7 @@ from zipfile import ZipFile, ZipInfo
 
 from game_data_loader import Catalog
 from game_resources import GameResources
+from unit_analysis import unit_metrics
 
 
 class GameDataTests(unittest.TestCase):
@@ -58,6 +59,7 @@ class GameDataTests(unittest.TestCase):
             """
 			<MechUnitRPGStats><KeyName>Fixture</KeyName><CoverStrengthMin>1.125</CoverStrengthMin>
 			<AABBHalfSize><x>8</x><y>12</y></AABBHalfSize><armors><Item><Min>2</Min><Max>4</Max></Item></armors>
+			<AntiChemicalArmors><Item><Min>70</Min><Max>75</Max></Item><Item/></AntiChemicalArmors>
 			<platforms><Item><guns><Item/><Item><Weapon href="../../Weapons/Main.xdb#xpointer(/WeaponRPGStats)"/>
 			</Item></guns></Item></platforms></MechUnitRPGStats>""",
         )
@@ -65,7 +67,7 @@ class GameDataTests(unittest.TestCase):
             "Weapons/Main.xdb",
             """
 			<WeaponRPGStats><shells><Item/><Item><CoverCrackRandom>0.625</CoverCrackRandom>
-			<AABBCrackBase>1.5</AABBCrackBase></Item></shells></WeaponRPGStats>""",
+			<AABBCrackBase>1.5</AABBCrackBase><piercingType>Chemical</piercingType></Item></shells></WeaponRPGStats>""",
         )
         catalog = Catalog(self.base)
         self.addCleanup(catalog.close)
@@ -76,14 +78,97 @@ class GameDataTests(unittest.TestCase):
         self.assertEqual(first.stats["AABBStrengthMax"], 1.0)
         self.assertEqual(first.stats["CoverStrengthMin"], 1.125)
         self.assertEqual(first.stats["AABBHalfSizeY"], 12)
+        self.assertEqual(first.stats["AccelerationTime"], 2)
+        self.assertEqual(first.anti_chemical_armors, [[70, 75], [100, 120]])
+        self.assertEqual(first.weapons[0].stats["piercingType"], "Kinetic")
+        self.assertEqual(first.weapons[1].stats["piercingType"], "Chemical")
         self.assertEqual(first.weapons[0].stats["AABBCrackBase"], 0)
         self.assertEqual(first.weapons[1].stats["AABBCrackBase"], 1.5)
         self.assertEqual(first.weapons[1].stats["CoverCrackRandom"], 0.625)
         self.assertEqual(first.weapons[1].stats["AreaCrackingBase"], 0.5)
         first.armors[0][0] = 9
+        first.anti_chemical_armors[0][0] = 90
         first.weapons[0].stats["DamagePower"] = 1
         self.assertEqual(second.armors[0][0], 2)
+        self.assertEqual(second.anti_chemical_armors[0][0], 70)
         self.assertEqual(second.weapons[0].stats["DamagePower"], 50)
+
+    def test_sight_and_movement_use_modified_engine_values(self):
+        self.put(
+            "Tank.xdb",
+            """<MechUnitRPGStats><Sight>25</Sight><Speed>36</Speed><RotateSpeed>45</RotateSpeed>
+            <AccelerationTime>4</AccelerationTime></MechUnitRPGStats>""",
+        )
+        self.put(
+            "Plane.xdb",
+            "<MechUnitRPGStats><DBtype>DB_RPG_TYPE_AVIA_FIGHTER</DBtype><Speed>200</Speed></MechUnitRPGStats>",
+        )
+        catalog = Catalog(self.base)
+        self.addCleanup(catalog.close)
+        unit = catalog.load_unit("Tank.xdb")
+        self.assertEqual(unit.anti_chemical_armors, [])
+        self.assertEqual(unit_metrics(unit, {}, catalog.rules)["Acceleration"], "2.5 m/s²")
+        # Add 9 km/h and 45 degrees per second, expressed in the engine's per-ms units.
+        bonuses = {"SightRange": (0, 0.8, 0), "Speed": (0.08, 2, 0), "RotateSpeed": (8.192, 1, 0)}
+        values = unit_metrics(unit, bonuses, catalog.rules)
+        self.assertEqual(values["Sight radius"], "20 m")
+        self.assertEqual(values["Forward speed"], "90 km/h")
+        self.assertEqual(values["Turn speed"], "90 deg/s")
+        self.assertEqual(values["Acceleration"], "6.25 m/s²")
+        for seconds in (0, -1):
+            unit.stats["AccelerationTime"] = seconds
+            self.assertEqual(unit_metrics(unit, {}, catalog.rules)["Acceleration"], "Instant")
+        self.assertNotIn("Acceleration", unit_metrics(catalog.load_unit("Plane.xdb"), {}, catalog.rules))
+
+    def test_rotation_hold_only_applies_to_a_movable_turret(self):
+        def platform(speed, arc):
+            return (
+                f"<Item><HorizontalRotationSpeed>{speed}</HorizontalRotationSpeed>"
+                f"<constraint><Max>{arc}</Max></constraint></Item>"
+            )
+
+        for name, turret in (
+            ("Hull", ""),
+            ("Fixed", platform(0, 1)),
+            ("Tiny", platform(1, 1e-6)),
+            ("Tank", platform(2, 1)),
+        ):
+            self.put(
+                f"{name}.xdb",
+                f"<MechUnitRPGStats><platforms>{platform(1, 1)}{turret}</platforms></MechUnitRPGStats>",
+            )
+        catalog = Catalog(self.base)
+        self.addCleanup(catalog.close)
+        for name in ("Hull", "Fixed", "Tiny"):
+            self.assertFalse(catalog.load_unit(f"{name}.xdb").has_rotating_turret)
+        tank = catalog.load_unit("Tank.xdb")
+        self.assertEqual(unit_metrics(tank, {}, catalog.rules)["Turret order hold"], "0.5 s")
+        catalog.rules["RotateTurretHoldTime"] = -50
+        self.assertEqual(unit_metrics(tank, {}, catalog.rules)["Turret order hold"], "0 s")
+
+    def test_cut_setup_times_removes_only_the_idle_delay(self):
+        self.put("GameRoot.xdb", '<GameRoot><Consts href="Game.xdb"/></GameRoot>')
+        self.put("Game.xdb", '<GameConsts><AI href="AI.xdb"/></GameConsts>')
+        self.put(
+            "AI.xdb",
+            """<AIGameConsts><CutSetupTimes>true</CutSetupTimes>
+            <RotateTurretHoldTime>750</RotateTurretHoldTime></AIGameConsts>""",
+        )
+        self.put(
+            "Gun.xdb",
+            """<MechUnitRPGStats><DBtype>DB_RPG_TYPE_ART_GUN</DBtype>
+            <UninstallRotate>1.2349</UninstallRotate><UninstallTransport>3</UninstallTransport></MechUnitRPGStats>""",
+        )
+        catalog = Catalog(self.base)
+        self.addCleanup(catalog.close)
+        gun = catalog.load_unit("Gun.xdb")
+        self.assertEqual(catalog.rules["RotateTurretHoldTime"], 750)
+        setup = unit_metrics(gun, {}, catalog.rules)
+        self.assertEqual(setup["Move/turn setup"], "1.234 s")
+        self.assertEqual(setup["Towing setup"], "3 s")
+        self.assertEqual(setup["Auto-deploy wait"], "None")
+        catalog.rules["CutSetupTimes"] = False
+        self.assertEqual(unit_metrics(gun, {}, catalog.rules), {**setup, "Auto-deploy wait": "1.5 to 2 s"})
 
     def test_ai_rules_and_single_experience_source(self):
         self.put("GameRoot.xdb", '<GameRoot><Consts href="Config/Root.xdb"/></GameRoot>')

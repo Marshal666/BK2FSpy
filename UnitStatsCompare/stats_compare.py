@@ -15,11 +15,13 @@ from imgui_bundle import hello_imgui, imgui, portable_file_dialogs
 
 from game_data_loader import Catalog, LEGACY_SPLASH, Unit
 from recent_items import load_recent_items, save_recent_items
-from unit_comparer import compare, firing_range, trajectory_name
+from unit_analysis import unit_metrics
+from unit_comparer import ARMOR_SIDES, compare, firing_range, is_chemical_piercing, trajectory_name, uses_chemical_armor
 
 
 SIDES = ("Attacker", "Defender")
-ARMOR = ["Front", "Left", "Back", "Right", "Top", "Bottom"]
+ARMOR = list(ARMOR_SIDES)
+PIERCING_TYPES = ["Kinetic", "Chemical"]
 PAGE_SIZE = 16
 PRIMARY_RESULTS = (
     "One-shot per projectile (%)",
@@ -32,6 +34,11 @@ ROLE_COLORS = ((0.95, 0.73, 0.43, 1), (0.55, 0.80, 0.93, 1))
 ACCENT = (0.57, 0.85, 0.75, 1)
 SUBTLE = (0.66, 0.73, 0.77, 1)
 UNIT_ALIASES = {"SmallAABBCoeff": "AABBCoef"}
+UNIT_HELP = {
+    "AccelerationTime": "Seconds from rest to top speed on the ground. Zero or less means instant acceleration.",
+    "UninstallTransport": "UninstallTransport in seconds to pack or deploy for transport.",
+    "UninstallRotate": "UninstallRotate in seconds to pack or deploy for pushing or turning.",
+}
 WEAPON_LABELS = {
     "BrokeTrackProbability": "Track break chance",
     "Area": "Primary splash radius",
@@ -39,6 +46,7 @@ WEAPON_LABELS = {
     "trajectory": "Trajectory",
     "FireRate": "Rate of fire",
     "AmmoPerBurst": "Rounds per burst",
+    "piercingType": "Piercing type",
 }
 PER_SHOT = (
     "Direct damage roll per projectile (%)",
@@ -64,8 +72,17 @@ class Selection:
         # CSoldierEntrenchSelfState forces the soldier to lie down after digging.
         return bool(self.unit and self.unit.stats.get("Infantry") and (self.entrenched or self.prone))
 
-    def bonuses(self, catalog):
-        return catalog.bonuses(self.unit, self.enabled, self.entrenched, self.reinf, self.level, self.foxhole)
+    def bonuses(self, catalog, night=False, bad_weather=False):
+        return catalog.bonuses(
+            self.unit,
+            self.enabled,
+            self.entrenched,
+            self.reinf,
+            self.level,
+            self.foxhole,
+            night=night,
+            bad_weather=bad_weather,
+        )
 
 
 def wrapped(text):
@@ -144,11 +161,14 @@ def edit_stats(stats, keys=None, table_id="Stats", weapon=False):
             continue
         value = stats[name]
         label = weapon_label(name) if weapon else UNIT_ALIASES.get(name, name)
-        field(label, name)
+        field(label, UNIT_HELP.get(name, name))
         control = "##" + name
         if name == "Infantry":
             wrapped("Infantry" if value else "Mechanical unit")
             continue
+        elif name == "piercingType":
+            edited, index = imgui.combo(control, int(is_chemical_piercing(value)), PIERCING_TYPES)
+            new_value = PIERCING_TYPES[index]
         elif isinstance(value, bool):
             edited, new_value = imgui.checkbox(control, value)
         elif isinstance(value, int):
@@ -190,6 +210,61 @@ def paired_stats(stats, table_id, headers, pairs):
                 tooltip(source)
     imgui.end_table()
     return changed
+
+
+def edit_armor(unit):
+    if unit.stats["Infantry"]:
+        muted("Infantry armor is zero on every side for both piercing types.")
+        return False
+    chemical = unit.anti_chemical_armors
+    changed = False
+    if fields("Armor setup"):
+        field(
+            "Anti-chemical sides",
+            "AntiChemicalArmors is ordered from front to bottom. Omitted sides use regular armor.",
+        )
+        edited, count = imgui.slider_int("##chemical_sides", len(chemical), 0, len(ARMOR))
+        if edited:
+            count = max(0, min(count, len(ARMOR)))
+            # Start each new override at the side's current armor. SArmor defaults to 100..120.
+            for i in range(len(chemical), count):
+                chemical.append(list(unit.armors[i]) if i < len(unit.armors) else [100.0, 120.0])
+            del chemical[count:]
+            changed = True
+        imgui.end_table()
+    muted("Armor values are minimum / maximum.")
+    if imgui.begin_table("Armor values", 3, imgui.TableFlags_.sizing_stretch_prop):
+        for header, weight in (("Side", 0.6), ("Regular", 1.2), ("Anti-chemical", 1.2)):
+            imgui.table_setup_column(header, imgui.TableColumnFlags_.width_stretch, weight)
+        imgui.table_headers_row()
+        for i, side in enumerate(ARMOR):
+            imgui.table_next_row()
+            imgui.table_set_column_index(0)
+            imgui.align_text_to_frame_padding()
+            wrapped(side)
+            for column, (key, ranges) in enumerate((("armors", unit.armors), ("AntiChemicalArmors", chemical)), 1):
+                imgui.table_set_column_index(column)
+                if i < len(ranges):
+                    imgui.set_next_item_width(-1)
+                    edited, bounds = imgui.input_float2(f"##{key}_{side}", ranges[i], format="%.4g")
+                    if edited:
+                        ranges[i] = list(bounds)
+                        changed = True
+                else:
+                    muted("Uses regular" if column == 2 else "Missing")
+        imgui.end_table()
+    return changed
+
+
+def armor_description(defender, facing, piercing):
+    if defender.stats["Infantry"]:
+        return "Infantry armor is zero for both piercing types."
+    side = facing.lower()
+    if uses_chemical_armor(defender, facing, piercing):
+        return f"Chemical piercing uses {side} anti-chemical armor."
+    if is_chemical_piercing(piercing):
+        return f"Chemical piercing falls back to regular {side} armor."
+    return f"Kinetic piercing uses regular {side} armor."
 
 
 def bonus_description(stat, modifier):
@@ -258,6 +333,8 @@ class CompareApp:
         self.release_height = 0.0
         self.angle = 0.0
         self.side = 0
+        self.night = False
+        self.bad_weather = False
         self.dirty = True
         self.results = {}
         self.result_message = ""
@@ -663,8 +740,29 @@ class CompareApp:
                 else:
                     selection.enabled.discard(name)
                 self.dirty = True
+        if imgui.tree_node("Environment modifiers"):
+            unit = selection.unit
+            for name, active, override, common, modifier in (
+                ("Night", self.night, unit.night_override, "NightStatModifier", unit.night_modifier),
+                (
+                    "Bad weather",
+                    self.bad_weather,
+                    unit.weather_override,
+                    "BadWeatherStatModifier",
+                    unit.weather_modifier,
+                ),
+            ):
+                source = "unit override" if override else "global modifier"
+                wrapped(f"{name} ({'active' if active else 'inactive'}) - {source}")
+                if imgui.is_item_hovered():
+                    tooltip(override or common)
+                if modifier:
+                    describe_bonuses(modifier)
+                else:
+                    muted("No stat changes.")
+            imgui.tree_pop()
         if imgui.tree_node("Applied stat bonuses"):
-            bonuses = selection.bonuses(self.catalog)
+            bonuses = selection.bonuses(self.catalog, self.night, self.bad_weather)
             if bonuses:
                 describe_bonuses(bonuses)
             else:
@@ -715,6 +813,14 @@ class CompareApp:
             identity = ("Infantry", "UnitType", "DBtype", "ReinfType")
             other = [key for key in unit.stats if key not in footprint + resistance + identity]
             self.dirty |= edit_stats(unit.stats, other, "Unit values")
+            if imgui.collapsing_header("Effective unit stats") and fields("Effective unit values", 1.3, 1):
+                bonuses = selection.bonuses(self.catalog, self.night, self.bad_weather)
+                for label, value in unit_metrics(unit, bonuses, self.rules).items():
+                    field(label)
+                    wrapped(value)
+                imgui.end_table()
+            if imgui.collapsing_header("Armor by side"):
+                self.dirty |= edit_armor(unit)
             if imgui.collapsing_header("Hit footprint", imgui.TreeNodeFlags_.default_open):
                 self.dirty |= edit_stats(unit.stats, ("SmallAABBCoeff",), "Footprint scale")
                 self.dirty |= paired_stats(
@@ -734,21 +840,12 @@ class CompareApp:
                         ("AreaDmgResistance", "AreaDmgResistanceMin", "AreaDmgResistanceMax"),
                     ),
                 )
-            if imgui.collapsing_header("Armor by side") and fields("Armor"):
-                field("Side")
-                muted("Minimum / maximum")
-                for i, (name, bounds) in enumerate(zip(ARMOR, unit.armors)):
-                    field(name)
-                    edited, values = imgui.input_float2("##" + name, bounds, format="%.4g")
-                    if edited:
-                        unit.armors[i] = values
-                        self.dirty = True
-                imgui.end_table()
             if imgui.collapsing_header("Unit record"):
                 muted(unit.path)
                 edit_stats(unit.stats, identity, "Unit record fields")
             imgui.end_tab_item()
         if weapon is not None and imgui.begin_tab_item("Weapon")[0]:
+            self.dirty |= edit_stats(weapon.stats, ("piercingType",), "Shell type", weapon=True)
             fire = (
                 "RangeMin",
                 "RangeMax",
@@ -763,7 +860,7 @@ class CompareApp:
                 "AimsForTop",
             )
             crack = [key for key in weapon.stats if "Crack" in key]
-            damage = [key for key in weapon.stats if key not in fire and key not in crack]
+            damage = [key for key in weapon.stats if key != "piercingType" and key not in fire and key not in crack]
             for label, keys in (("Fire control", fire), ("Damage and piercing", damage), ("Cracking", crack)):
                 if imgui.collapsing_header(label, imgui.TreeNodeFlags_.default_open):
                     self.dirty |= edit_stats(weapon.stats, keys, label + " fields", weapon=True)
@@ -784,7 +881,7 @@ class CompareApp:
         elif not attacker.unit.weapons:
             self.result_message = "The attacker has no weapon."
         else:
-            bonuses = [s.bonuses(self.catalog) for s in self.selections]
+            bonuses = [s.bonuses(self.catalog, self.night, self.bad_weather) for s in self.selections]
             rules = dict(
                 self.rules,
                 AttackerEntrenched=attacker.entrenched,
@@ -837,6 +934,8 @@ class CompareApp:
                     self.rules["ArmorForAreaDamage"] = value
                     self.dirty = True
             imgui.end_table()
+        if mode == 0:
+            muted("Legacy splash checks regular armor for both piercing types.")
         if mode:
             wrapped("Falloff = a*x*x + b*x + c. x is distance as a fraction of the splash radius.")
             self.dirty |= edit_stats(self.rules["AreaDamageFalloff"])
@@ -871,6 +970,13 @@ class CompareApp:
             self.dirty |= edited
             field("Armor side")
             edited, self.side = imgui.combo("##side", self.side, ["Auto"] + ARMOR)
+            self.dirty |= edited
+            field("Environment")
+            edited, self.night = imgui.checkbox("Night", self.night)
+            self.dirty |= edited
+            if imgui.get_content_region_avail().x > hello_imgui.em_size(10):
+                imgui.same_line()
+            edited, self.bad_weather = imgui.checkbox("Bad weather", self.bad_weather)
             self.dirty |= edited
             if trajectory == "BOMB":
                 field("Release height (m)")
@@ -910,6 +1016,14 @@ class CompareApp:
         for label, names in (("Projectile outcomes", per_shot), ("Impact and damage rolls", details)):
             if names and imgui.collapsing_header(label, imgui.TreeNodeFlags_.default_open):
                 imgui.push_id(label)
+                if names is details:
+                    facing = next((side for side in ARMOR if f"{side} armor minimum" in self.results), None)
+                    if facing:
+                        muted(
+                            armor_description(
+                                self.selections[1].unit, facing, weapon.stats.get("piercingType", "Kinetic")
+                            )
+                        )
                 result_rows(self.results, names, resistance_active)
                 imgui.pop_id()
         if imgui.collapsing_header("Model assumptions"):

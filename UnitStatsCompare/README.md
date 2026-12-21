@@ -4,24 +4,57 @@ Compare editable Blitzkrieg 2 unit and ammunition records in a Dear ImGui deskto
 
 ## Run
 
-From this directory, use Python 3.11 or newer. For a fresh virtual environment, install the dependencies and start the comparer with
+On Windows, open `dist/stats_compare.exe` and select the game's **Data** directory. The executable includes Python and the application libraries. You supply the game data and, optionally, a mod folder. To make a fresh executable, follow the [build instructions](#build-the-windows-x64-executable).
+
+To run from source, use Python 3.11 or newer. The examples below start in `BK2FSpy/UnitStatsCompare` and assume `OpenBK2` and `BK2FSpy` are sibling directories.
 
 ```sh
 python -m pip install -r requirements.txt
-python stats_compare.py ../../../Versions/Current/Data
-```
-
-If Python 3.15 already has the packages installed, launch it directly with
-
-```sh
-python3.15 stats_compare.py ../../../Versions/Current/Data
+python stats_compare.py ../../OpenBK2/Versions/Current/Data
 ```
 
 Omit the path to choose folders in the app, or supply a second path to mount a mod. Search for a unit by its localized name or resource path, or browse the multiplayer roster. Squad entries list the individual soldier types.
 
+## Build the Windows x64 executable
+
+Use **Windows and x64 CPython**. This build was tested with CPython 3.15.0, PyInstaller 6.22.3, imgui-bundle 1.93.101, NumPy 2.5.5 and Pillow 13.0.0. Close any running copy of `dist/stats_compare.exe`. From `BK2FSpy\UnitStatsCompare`, run these PowerShell commands in order, continuing only if each succeeds.
+
+```powershell
+python3.15 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt "pyinstaller==6.22.3"
+.\.venv\Scripts\python.exe -m unittest discover -v
+.\.venv\Scripts\python.exe build_windows.py
+```
+
+If your Python installation uses the Windows launcher, use `py -3.15 -m venv .venv` for the first command. For later builds with the same dependencies, rerun the tests and the build command.
+
+[build_windows.py](build_windows.py) checks for an x64 interpreter and packages `stats_compare.py` as a single windowed executable. It includes the application icon, ImGui assets, GLFW, the DDS decoder for unit icons and license files. The script stages the build in a temporary directory, then replaces `dist\stats_compare.exe` after PyInstaller succeeds. The executable can be copied on its own. Git ignores the generated `dist` directory.
+
+To check the build, launch it with your Data path, select two units and toggle **Night** and **Bad weather**. With the stock modifiers and a nonzero dispersion radius, the combined radius should be 1.95 times the daytime value.
+
+```powershell
+.\dist\stats_compare.exe "..\..\OpenBK2\Versions\Current\Data"
+```
+
+## Set up a comparison
+
 Choosing a unit adds it to the **Pinned units** bar. You can also use **Pin** in the picker to add a unit for later. Use **Set attacker** or **Set defender** on a pin to put it in the matchup. **Unpin** removes it from the bar. Pins belong to the currently loaded game and mod.
 
 Select a gun and shell, set the range in gameplay meters, and set the bearing relative to the defender. Auto armor side follows the shell trajectory and direction. Swapping the units keeps their edited loadouts. On narrower windows, use the Attacker, Comparison and Defender tabs to move between panels.
+
+### Armor and ammunition
+
+**Weapon > Piercing type** edits the selected shell's `piercingType`. Older shells default to `Kinetic`. **Unit > Armor by side** shows regular armor and `AntiChemicalArmors` side by side. The **Anti-chemical sides** slider sets how many entries are supplied, in front, left, back, right, top and bottom order. New entries start with the regular values for that side.
+
+A `Chemical` direct hit uses the selected side's anti-chemical range when present. An omitted side follows any edits to regular armor. An explicit 0 to 0 range remains zero. Infantry always has zero armor. **Impact and damage rolls** identifies the armor used for direct penetration. Legacy splash always checks regular armor. Resistance-based splash uses the unit's area resistance.
+
+### Conditions and movement
+
+**Night** and **Bad weather** affect both units. Each unit's `NighttimeModifier` and `BadWeatherModifier` independently replace the corresponding global `Common/NightStatModifier` and `Common/BadWeatherStatModifier` records. A neutral override cancels that condition's penalty. **Modifiers > Environment modifiers** shows each source, and **Applied stat bonuses** includes all active effects.
+
+**Unit > Effective unit stats** shows the adjusted sight radius and forward speed. Mechanical units also show turn speed. Ground acceleration uses top speed divided by `AccelerationTime` in seconds. Missing values default to 2 seconds and nonpositive values give instant acceleration. This assumes ordinary forward movement without terrain or formation limits. Aircraft use a separate flight model.
+
+For a rotating turret, `RotateTurretHoldTime` is the hold after a rotation order completes (default 500 ms). Artillery uses `UninstallRotate` for moving or turning and `UninstallTransport` for towing, in seconds per pack or deploy action. `CutSetupTimes` skips the additional 1.5 to 2 second idle wait before automatic deployment. The action timers still apply. The firing estimate assumes a deployed unit with a spotted target, so these timers and the unit's own sight radius do not restrict that estimate.
 
 ## Reading the results
 
@@ -42,4 +75,4 @@ For resistance-based splash, the comparer calculates mean damage over distance b
 
 The matchup assumes a stationary target on level ground, available to the explosion's target search. It excludes obstructions, other units, movement, animation delays and flight time. Bombs use an entered release height and assume the nominal landing point is on the target. Guided missiles, torpedoes and flamethrowers display conditional impact statistics because their flight or sequence of explosions depends on additional game state.
 
-Run the headless regression suite with `python -m unittest discover -v`. The engine-side behavior is documented in [Hit processing, armor, cover, and damage](../../../docs/hit-processing.md).
+Run the headless regression suite with `python -m unittest discover -v`. For the engine rules, see `docs/hit-processing.md` in the OpenBK2 checkout. This update was checked against OpenBK2 revision `1d8275b48`.

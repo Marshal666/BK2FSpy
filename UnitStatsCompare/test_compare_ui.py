@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from imgui_bundle import imgui
 
-from stats_compare import CompareApp, tooltip
+from game_data_loader import Catalog, Unit, Weapon
+from stats_compare import CompareApp, Selection, edit_armor, edit_stats, tooltip
 
 
 class CompareUITests(unittest.TestCase):
@@ -17,6 +18,67 @@ class CompareUITests(unittest.TestCase):
         io.delta_time = 1 / 60
         # Layout needs font metrics, but no GPU or desktop window.
         io.backend_flags |= imgui.BackendFlags_.renderer_has_textures
+
+    def render_panel(self, draw):
+        imgui.get_io().display_size = (700, 800)
+        imgui.new_frame()
+        imgui.set_next_window_size((650, 760))
+        imgui.begin("Panel")
+        try:
+            return draw()
+        finally:
+            imgui.end()
+            imgui.render()
+
+    def test_editing_chemical_armor_copies_only_the_selected_prefix(self):
+        unit = Unit("Tank", "tank", {"Infantry": False}, [[i, i + 1] for i in range(6)], [], {})
+        with patch.object(imgui, "slider_int", return_value=(True, 2)):
+            self.assertTrue(self.render_panel(lambda: edit_armor(unit)))
+        self.assertEqual(unit.anti_chemical_armors, [[0, 1], [1, 2]])
+        original = imgui.input_float2
+
+        def edit_front(label, bounds, **kwargs):
+            return (True, [72, 81]) if label == "##AntiChemicalArmors_Front" else original(label, bounds, **kwargs)
+
+        with patch.object(imgui, "input_float2", side_effect=edit_front):
+            self.assertTrue(self.render_panel(lambda: edit_armor(unit)))
+        self.assertEqual(unit.anti_chemical_armors, [[72, 81], [1, 2]])
+        self.assertEqual(unit.armors[0], [0, 1])
+        with patch.object(imgui, "slider_int", return_value=(True, 0)):
+            self.assertTrue(self.render_panel(lambda: edit_armor(unit)))
+        self.assertEqual(unit.anti_chemical_armors, [])
+
+    def test_shell_editor_and_environment_controls_update_the_matchup(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        Path(tmp.name, "Target.xdb").write_text("<MechUnitRPGStats/>", encoding="utf-8")
+        catalog = Catalog(tmp.name)
+        self.addCleanup(catalog.close)
+        app = CompareApp()
+        app.catalog = catalog
+        app.rules = catalog.rules.copy()
+        shell = {"piercingType": "Kinetic", "Piercing": 50, "PiercingRandom": 0, "RangeMax": 20}
+        attacker = Unit("Shooter", "a", {"Infantry": False}, [], [Weapon("Shot", "w", shell)], {})
+        defender = Unit("Target", "d", {"Infantry": False}, [[0, 0] for _ in range(6)], [], {})
+        defender.anti_chemical_armors = [[60, 60]]
+        attacker.night_modifier = {"WeaponPiercing": (0, 2, 0)}
+        defender.weather_modifier = {"Cover": (0, 0.25, 0)}
+        app.selections = [Selection(attacker), Selection(defender)]
+        app.range = 10
+        self.render_panel(app.comparison_panel)
+        self.assertEqual(app.results["Front armor minimum"], 0)
+        with patch.object(imgui, "combo", return_value=(True, 1)):
+            app.dirty = self.render_panel(lambda: edit_stats(shell, ["piercingType"], weapon=True))
+        self.assertEqual(shell["piercingType"], "Chemical")
+        self.render_panel(app.comparison_panel)
+        self.assertEqual(app.results["Front armor minimum"], 60)
+        self.assertEqual(app.results["Penetration given combat-box hit (%)"], 0)
+        self.assertEqual(app.results["Pass cover given hit (%)"], 100)
+        with patch.object(imgui, "checkbox", return_value=(True, True)):
+            self.render_panel(app.comparison_panel)
+        self.assertTrue(app.night and app.bad_weather)
+        self.assertEqual(app.results["Penetration given combat-box hit (%)"], 100)
+        self.assertEqual(app.results["Pass cover given hit (%)"], 25)
 
     def render_tooltip(self, text, width):
         imgui.get_io().display_size = (width, 600)

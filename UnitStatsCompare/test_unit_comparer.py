@@ -11,7 +11,7 @@ from probability_calculation import (
     piercing_probability,
     shots_and_bursts,
 )
-from unit_comparer import compare, firing_range
+from unit_comparer import compare, firing_range, uses_chemical_armor
 
 
 class ProbabilityTests(unittest.TestCase):
@@ -88,6 +88,62 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(outcome["Estimated shots to kill"], 4)
         self.assertAlmostEqual(outcome["Estimated firing time to kill (s)"], 3.7)
         self.assertAlmostEqual(self.compare({"AttackerEntrenched": True})["Estimated firing time to kill (s)"], 5.2)
+
+    def test_selected_shell_piercing_type_and_partial_side_fallback(self):
+        self.defender.anti_chemical_armors = [[30.999999, 31.9], [0, 0]]
+        self.defender.armors[1] = [31, 31]
+        # Front chemical armor truncates to [30, 31]. An authored zero left side
+        # is a real override, and the unprovided back side uses the kinetic range.
+        cases = ((0, 30, 50), (90, 0, 100), (180, 10, 100))
+        for piercing_type in ("Chemical", 1, "1"):
+            self.attacker.weapons = [
+                SimpleNamespace(stats=self.shell),
+                SimpleNamespace(stats=dict(self.shell, piercingType=piercing_type)),
+            ]
+            for angle, minimum, expected in cases:
+                with self.subTest(piercing_type=piercing_type, angle=angle):
+                    result = compare(self.attacker, 1, self.defender, 10, angle, "Auto", {}, {}, {})
+                    side = {0: "Front", 90: "Left", 180: "Back"}[angle]
+                    self.assertEqual(result[f"{side} armor minimum"], minimum)
+                    self.assertEqual(result["Direct damage roll per projectile (%)"], expected)
+        for piercing_type in (None, "Kinetic", 0):
+            with self.subTest(piercing_type=piercing_type):
+                if piercing_type is not None:
+                    self.shell["piercingType"] = piercing_type
+                self.assertEqual(self.compare(angle=90)["Direct damage roll per projectile (%)"], 0)
+        self.assertTrue(uses_chemical_armor(self.defender, "Left", "Chemical"))
+        self.assertFalse(uses_chemical_armor(self.defender, "Back", "Chemical"))
+
+    def test_chemical_top_bottom_empty_profile_and_infantry(self):
+        self.defender.anti_chemical_armors = [[31, 31] for _ in range(5)]
+        self.shell.update(trajectory="TRAJECTORY_HOWITZER", Area2=1, piercingType="Chemical")
+        self.assertEqual(self.compare()["Top armor minimum"], 31)
+        self.assertEqual(self.compare()["Direct damage roll per projectile (%)"], 0)
+        self.assertEqual(self.compare(side="Bottom")["Direct damage roll per projectile (%)"], 100)
+        self.defender.anti_chemical_armors.clear()
+        self.assertEqual(self.compare()["Direct damage roll per projectile (%)"], 100)
+        self.defender.anti_chemical_armors = [[1000, 1000] for _ in range(6)]
+        self.stats["Infantry"] = True
+        self.assertFalse(uses_chemical_armor(self.defender, "Top", "Chemical"))
+        self.assertEqual(self.compare()["Top armor minimum"], 0)
+        self.assertEqual(self.compare()["Direct damage roll per projectile (%)"], 100)
+
+    def test_chemical_shell_splash_uses_kinetic_armor_only_in_legacy(self):
+        self.stats["AABBCenterX"] = 37
+        self.shell.update(
+            Area=2, Area2=2, DamagePower=100, piercingType="Chemical", AreaCrackingBase=1, AreaCrackingRandom=0
+        )
+        for regular, chemical, expected in ((300, 500, 100), (301, 0, 0)):
+            with self.subTest(regular=regular, chemical=chemical):
+                self.defender.armors[0] = [regular, regular]
+                self.defender.anti_chemical_armors = [[chemical, chemical]]
+                result = self.compare()
+                self.assertEqual(result["Front armor minimum"], chemical)
+                self.assertEqual(result["Splash damage roll per projectile (%)"], expected)
+                self.assertEqual(result["Mean damage per projectile"], expected * 0.3)
+                self.assertEqual(
+                    self.compare({"AreaDamageSystem": "ResistanceBased"})["Splash damage roll per projectile (%)"], 100
+                )
 
     def test_direct_rejection_never_retries_as_splash(self):
         self.stats.update(AABBCenterX=4, SmallAABBCoeff=0.1)

@@ -1,13 +1,15 @@
 """Editable XDB records for the comparer, in the units used by the game database."""
 
+import dataclasses
 import io
+import math
 import posixpath
-from dataclasses import dataclass
 from functools import lru_cache
 from xml.etree import ElementTree as ET
 
 from game_resources import GameResources, resource_key
 from legacy_settings import legacy_rules
+from probability_calculation import float32
 
 
 UNIT_TAGS = ("MechUnitRPGStats", "InfantryRPGStats")
@@ -18,6 +20,7 @@ UNIT_DEFAULTS = {
     "MaxHP": 100.0,
     "Sight": 20.0,
     "Speed": 0.0,
+    "AccelerationTime": 2.0,
     "RotateSpeed": 0.0,
     "SmallAABBCoeff": 0.0,
     "AABBStrengthMin": 1.0,
@@ -38,6 +41,7 @@ WEAPON_DEFAULTS = {
 SHELL_DEFAULTS = {
     "trajectory": "TRAJECTORY_LINE",
     "DamageType": "DAMAGE_HEALTH",
+    "piercingType": "Kinetic",
     "Piercing": 0,
     "PiercingRandom": 100,
     "DamagePower": 50.0,
@@ -60,14 +64,14 @@ IDENTITY = (0.0, 1.0, 0)
 LEGACY_SPLASH = {"AreaDamageCoeff": 0.30, "ArmorForAreaDamage": 300}
 
 
-@dataclass
+@dataclasses.dataclass
 class Weapon:
     name: str
     path: str
     stats: dict
 
 
-@dataclass
+@dataclasses.dataclass
 class Unit:
     name: str
     path: str
@@ -75,6 +79,12 @@ class Unit:
     armors: list
     weapons: list
     abilities: dict
+    anti_chemical_armors: list = dataclasses.field(default_factory=list)
+    has_rotating_turret: bool = False
+    night_modifier: dict = dataclasses.field(default_factory=dict)
+    weather_modifier: dict = dataclasses.field(default_factory=dict)
+    night_override: str = ""
+    weather_override: str = ""
 
 
 def _fields(record, defaults):
@@ -86,6 +96,26 @@ def _fields(record, defaults):
         else:
             values[field] = type(default)(raw.strip())
     return values
+
+
+def _armor_ranges(record, tag):
+    # Keep a partial chemical array short so it inherits later regular armor edits.
+    return [
+        [float(side.findtext("Min", "100")), float(side.findtext("Max", "120"))]
+        for side in record.findall(f"{tag}/Item")[:6]
+    ]
+
+
+def _rotates_horizontally(platform):
+    # SConstraint::ToAIUnits quantizes the arc before HasRotatingTurret tests its endpoints.
+    def limit(name):
+        angle = float32(float(platform.findtext(f"constraint/{name}", "0")))
+        if math.isnan(angle):
+            return 0
+        turns = min(1.0, max(-1.0, float32(angle / float32(math.tau))))
+        return int(float32(turns * 65535)) & 0xFFFF
+
+    return float(platform.findtext("HorizontalRotationSpeed", "0")) != 0 and limit("Min") != limit("Max")
 
 
 class Catalog:
@@ -186,8 +216,11 @@ class Catalog:
             return None
 
     def _modifier(self, owner, node):
+        return self._read_modifier(self._ref(owner, node))
+
+    def _read_modifier(self, path):
         result = {}
-        for field in self._xml(self._ref(owner, node)):
+        for field in self._xml(path):
             if field.find("AddBonus") is None and field.find("MultBonus") is None and field.find("ZeroCount") is None:
                 continue
             value = (
@@ -201,13 +234,15 @@ class Catalog:
 
     def _load_ai(self, path, game_folder, mod_folder):
         ai = self._xml(path)
+        self.night_modifier_path = self._ref(path, ai.find("Common/NightStatModifier"))
+        self.weather_modifier_path = self._ref(path, ai.find("Common/BadWeatherStatModifier"))
         self.rules["AreaDamageSystem"] = ai.findtext("AreaDamageSystem", "Legacy")
         curve = ai.find("AreaDamageFalloff")
         if curve is not None:
             self.rules["AreaDamageFalloff"] = _fields(curve, self.rules["AreaDamageFalloff"])
-        self.rules["DisableEntrenchmentReloadSlowdown"] = ai.findtext(
-            "DisableEntrenchmentReloadSlowdown", "false"
-        ).strip().lower() in ("true", "1")
+        for flag in ("DisableEntrenchmentReloadSlowdown", "CutSetupTimes"):
+            self.rules[flag] = ai.findtext(flag, "false").strip().lower() in ("true", "1")
+        self.rules["RotateTurretHoldTime"] = int(ai.findtext("RotateTurretHoldTime", "500"))
         properties = self._xml(self._ref(path, ai.find("AIPropertyConsts")))
         if properties.tag == "AIPropertyConsts":
             # A bound properties resource replaces the whole profile, even when some XML fields are absent.
@@ -281,22 +316,29 @@ class Catalog:
         if record.tag not in UNIT_TAGS:
             raise ValueError(f"Expected a mech or infantry RPG stats record at {path}.")
         stats = _fields(record, UNIT_DEFAULTS)
+        # UnitCreation replaces each entire source. A valid neutral record cancels its global penalty.
+        night_override = self._ref(path, record.find("NighttimeModifier"))
+        weather_override = self._ref(path, record.find("BadWeatherModifier"))
+        night_modifier = self._read_modifier(night_override or self.night_modifier_path)
+        weather_modifier = self._read_modifier(weather_override or self.weather_modifier_path)
         stats["Infantry"] = record.tag == "InfantryRPGStats"
         stats["DBtype"] = record.findtext("DBtype", "")
         stats["UnitType"] = record.findtext("UnitType", "")
         stats["ReinfType"] = self.reinf_types.get(stats["DBtype"], "")
         if stats["DBtype"].startswith("DB_RPG_TYPE_AVIA_"):
             stats.update(_fields(record, dict.fromkeys(AVIATION_FIELDS, 0.0)))
+        if stats["DBtype"].startswith("DB_RPG_TYPE_ART_"):
+            stats.update(_fields(record, {"UninstallTransport": 0.0, "UninstallRotate": 0.0}))
         for vector in ("AABBCenter", "AABBHalfSize"):
             for axis in ("x", "y"):
                 stats[vector + axis.upper()] = float(record.findtext(f"{vector}/{axis}", "0"))
-        armors = [
-            [float(side.findtext("Min", "100")), float(side.findtext("Max", "120"))]
-            for side in record.findall("armors/Item")
-        ]
         # Infantry's GetRandomArmor returns zero for every side. Mech armor is authored per side.
         if stats["Infantry"]:
             armors = [[0.0, 0.0] for _ in range(6)]
+            chemical = []
+        else:
+            armors = _armor_ranges(record, "armors")
+            chemical = _armor_ranges(record, "AntiChemicalArmors")
         actions = self._ref(path, record.find("Actions")) or self.resources.resolve(
             "", "Other/UnitActions/Game/Units/dummy.xdb"
         )
@@ -320,10 +362,30 @@ class Catalog:
                     fields.update(_fields(shell, SHELL_DEFAULTS))
                     label = f"{self.name(weapon_path)} [{platform_index + 1}/{gun_index + 1}/{shell_index + 1}]"
                     weapons.append(Weapon(label, weapon_path, fields))
-        return Unit(self.name(path), path, stats, armors, weapons, abilities)
+        return Unit(
+            self.name(path),
+            path,
+            stats,
+            armors,
+            weapons,
+            abilities,
+            anti_chemical_armors=chemical,
+            # The first platform is the hull, even if it has a rotation speed.
+            has_rotating_turret=any(_rotates_horizontally(p) for p in platforms[1:]),
+            night_modifier=night_modifier,
+            weather_modifier=weather_modifier,
+            night_override=night_override,
+            weather_override=weather_override,
+        )
 
-    def bonuses(self, unit, enabled_ability_names, entrenched, reinf_type, level, foxhole=""):
+    def bonuses(
+        self, unit, enabled_ability_names, entrenched, reinf_type, level, foxhole="", *, night=False, bad_weather=False
+    ):
         sources = []
+        if night:
+            sources.append(unit.night_modifier)
+        if bad_weather:
+            sources.append(unit.weather_modifier)
         if entrenched and unit.stats["Infantry"] and self.foxholes:
             sources.append(self.foxholes[foxhole or next(iter(self.foxholes))])
         elif entrenched and self.tank_pits and not unit.stats["Infantry"]:

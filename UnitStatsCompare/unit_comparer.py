@@ -71,6 +71,30 @@ def _armor_side(side, angle, trajectory, burst):
     return ((angle + 8191) // 16384) % 4
 
 
+def is_chemical_piercing(piercing_type):
+    return piercing_type == 1 or str(piercing_type).strip().lower() in ("chemical", "1")
+
+
+def uses_chemical_armor(defender, side, piercing_type):
+    """Whether this resolved impact side has an active anti-chemical armor override."""
+    if not is_chemical_piercing(piercing_type) or defender.stats.get("Infantry", False):
+        return False
+    if isinstance(side, str):
+        side = ARMOR_SIDES.index(side.capitalize())
+    return 0 <= side < len(getattr(defender, "anti_chemical_armors", ()))
+
+
+def _armor_range(defender, side, piercing_type="Kinetic"):
+    if defender.stats.get("Infantry", False):
+        return 0, 0
+    # GetArmorForSide falls back per side when a mechanical unit has a partial override.
+    armors = defender.anti_chemical_armors if uses_chemical_armor(defender, side, piercing_type) else defender.armors
+    if side >= len(armors):
+        raise ValueError(f"Missing {ARMOR_SIDES[side].lower()} armor on defender")
+    # SMechUnitRPGStats::SArmor converts both profiles from binary32 to integer.
+    return tuple(int(float32(value)) for value in armors[side])
+
+
 def _crack(shell, target, attack_name, defense_name, attack_default, defense_default):
     return crack_probability(
         shell.get(attack_name + "Base", attack_default[0]),
@@ -174,13 +198,7 @@ def compare(
     infantry = bool(target.get("Infantry", False))
     tank = str(target.get("DBtype", "")).startswith(("DB_RPG_TYPE_ARM_", "DB_RPG_TYPE_SPG_"))
     targeting_track = rules.get("TrackTargeting", False)
-    if infantry:
-        armor_min = armor_max = 0
-    elif side < len(defender.armors):
-        # SMechUnitRPGStats::SArmor first reads binary32 and then truncates to an integer.
-        armor_min, armor_max = (int(float32(n)) for n in defender.armors[side])
-    else:
-        raise ValueError(f"Missing {ARMOR_SIDES[side].lower()} armor on defender")
+    armor_min, armor_max = _armor_range(defender, side, shell.get("piercingType", "Kinetic"))
     piercing = shell.get("Piercing", 0)
     variation = shell.get("PiercingRandom", 100)
     piercing_mod = attacker_bonuses.get("WeaponPiercing", IDENTITY)
@@ -296,7 +314,8 @@ def compare(
                         tails = [sum(b.at_least(hp) for b in values) for values in limits]
                         falloff_kill_error += abs(tails[0] - tails[1])
         else:
-            armor_gate = armor_probability(rules.get("ArmorForAreaDamage", 300), armor_min, armor_max)
+            # ProcessAreaDamage explicitly requests kinetic armor for every legacy splash roll.
+            armor_gate = armor_probability(rules.get("ArmorForAreaDamage", 300), *_armor_range(defender, side))
             gate = cover_pass * armor_gate
             area = gate * sum(p * geometry.splash(radius, s) for s, p in scales.items())
             if infantry and not rules.get("InfantryProne"):

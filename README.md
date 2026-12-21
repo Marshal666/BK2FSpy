@@ -2,7 +2,7 @@
 
 Collection of scripts for making tools that manipulate Blitzkrieg 2 game files.
 
-Run the [Dear ImGui Unit Stats Compare](UnitStatsCompare/README.md) from source to use the current OpenBK2 combat rules.
+For the current OpenBK2 combat rules, run [Unit Stats Compare](UnitStatsCompare/README.md) from source or [build the Windows x64 executable](UnitStatsCompare/README.md#build-the-windows-x64-executable). The build writes `UnitStatsCompare/dist/stats_compare.exe`.
 
 # Where EXE?
 Here EXE:
